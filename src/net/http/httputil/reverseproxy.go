@@ -583,6 +583,13 @@ func (p *ReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		outreq.Header.Set("User-Agent", "")
 	}
 
+	if outreq.Body != nil && len(outreq.Trailer) > 0 && len(req.Trailer) > 0 {
+		// Issue 82939: the server fills in the values of req.Trailer only
+		// once the body has been read to EOF, after req was cloned into outreq.
+		// Copy them into outreq.Trailer before the Transport writes it.
+		outreq.Body = &trailerCopyingBody{ReadCloser: outreq.Body, src: req.Trailer, dst: outreq.Trailer}
+	}
+
 	var (
 		roundTripMutex sync.Mutex
 		roundTripDone  bool
@@ -708,6 +715,26 @@ func shouldPanicOnCopyError(req *http.Request) bool {
 	// Otherwise act like Go 1.10 and earlier to not break
 	// existing tests.
 	return false
+}
+
+// trailerCopyingBody wraps an outbound request body.
+// When the body reaches EOF, it sets each trailer in dst that has no value
+// to the value of the same trailer in src.
+type trailerCopyingBody struct {
+	io.ReadCloser
+	src, dst http.Header
+}
+
+func (b *trailerCopyingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		for k, vv := range b.dst {
+			if vv == nil && b.src[k] != nil {
+				b.dst[k] = append([]string(nil), b.src[k]...)
+			}
+		}
+	}
+	return n, err
 }
 
 // removeHopByHopHeaders removes hop-by-hop headers.

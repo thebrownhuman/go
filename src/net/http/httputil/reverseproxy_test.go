@@ -1854,6 +1854,101 @@ func TestUnannouncedTrailer(t *testing.T) {
 
 }
 
+// Issue 82939: request trailers are forwarded with their values.
+func TestReverseProxyRequestTrailer(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		for _, mode := range []string{"Director", "Rewrite"} {
+			name := mode
+			if h2 {
+				name += "/h2"
+			}
+			t.Run(name, func(t *testing.T) {
+				testReverseProxyRequestTrailer(t, mode, h2)
+			})
+		}
+	}
+}
+
+func testReverseProxyRequestTrailer(t *testing.T, mode string, h2 bool) {
+	newServer := func(h http.Handler) *httptest.Server {
+		s := httptest.NewUnstartedServer(h)
+		if h2 {
+			s.EnableHTTP2 = true
+			s.StartTLS()
+		} else {
+			s.Start()
+		}
+		return s
+	}
+
+	gotTrailer := make(chan http.Header, 1)
+	backend := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.ReadAll(r.Body); err != nil {
+			t.Errorf("backend: reading body: %v", err)
+		}
+		gotTrailer <- r.Trailer
+	}))
+	defer backend.Close()
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyHandler := &ReverseProxy{
+		ErrorLog:  log.New(io.Discard, "", 0),
+		Transport: backend.Client().Transport,
+	}
+	if mode == "Director" {
+		proxyHandler.Director = NewSingleHostReverseProxy(backendURL).Director
+	} else {
+		proxyHandler.Rewrite = func(r *ProxyRequest) {
+			r.SetURL(backendURL)
+			r.Out.Trailer.Set("X-Set-By-Proxy", "proxy")
+			r.Out.Trailer.Del("X-Removed-By-Proxy")
+		}
+	}
+	frontend := newServer(proxyHandler)
+	defer frontend.Close()
+
+	pr, pw := io.Pipe()
+	req, err := http.NewRequest("POST", frontend.URL, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Trailer = http.Header{
+		"X-Checksum":         nil,
+		"X-Set-By-Proxy":     nil,
+		"X-Removed-By-Proxy": nil,
+	}
+	go func() {
+		pw.Write([]byte("hello"))
+		req.Trailer.Set("X-Checksum", "crc32=3610a686")
+		req.Trailer.Set("X-Set-By-Proxy", "client")
+		req.Trailer.Set("X-Removed-By-Proxy", "client")
+		pw.Close()
+	}()
+	res, err := frontend.Client().Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	res.Body.Close()
+	if h2 && res.ProtoMajor != 2 {
+		t.Fatalf("frontend response protocol = %v; want HTTP/2", res.Proto)
+	}
+
+	got := <-gotTrailer
+	if g, w := got.Get("X-Checksum"), "crc32=3610a686"; g != w {
+		t.Errorf("backend Trailer(X-Checksum) = %q; want %q", g, w)
+	}
+	if mode == "Rewrite" {
+		if g, w := got.Get("X-Set-By-Proxy"), "proxy"; g != w {
+			t.Errorf("backend Trailer(X-Set-By-Proxy) = %q; want %q", g, w)
+		}
+		if v, ok := got["X-Removed-By-Proxy"]; ok {
+			t.Errorf("backend Trailer(X-Removed-By-Proxy) = %q; want no trailer", v)
+		}
+	}
+}
+
 func TestSetURL(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(r.Host))
